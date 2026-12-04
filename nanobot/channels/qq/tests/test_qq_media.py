@@ -348,3 +348,52 @@ async def test_post_base64file_filters_response_to_file_info() -> None:
     assert result == {"file_info": "fi_123"}
     assert "file_uuid" not in result
     assert "ttl" not in result
+
+
+@pytest.mark.asyncio
+async def test_bot_client_raises_botpy_default_timeout() -> None:
+    """botpy defaults to a 5s total HTTP budget, which a multi-MB base64 upload
+    cannot meet. The client must opt out of that default (issue #6652)."""
+    channel = QQChannel(QQConfig(app_id="app", secret="secret", allow_from=["*"]), MessageBus())
+
+    bot = qq._make_bot_class(channel)()
+
+    assert bot.http.timeout > 5
+    assert bot.http.timeout >= qq._QQ_CLIENT_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_send_media_retries_a_transient_empty_upload(tmp_path) -> None:
+    """botpy swallows an upload timeout and returns None; that is transient, so the
+    attachment must be retried instead of degrading to '[Attachment send failed]'."""
+    channel = QQChannel(QQConfig(app_id="app", secret="secret", allow_from=["*"]), MessageBus())
+    channel._client = _FakeClient()
+
+    attachment = tmp_path / "report.pdf"
+    attachment.write_bytes(b"%PDF-1.4 payload")
+
+    upload = AsyncMock(side_effect=[None, {"file_info": "fi_123"}])
+    with patch.object(channel, "_post_base64file", new=upload):
+        sent = await channel._send_media("user1", str(attachment), "m1", False)
+
+    assert sent is True
+    assert upload.await_count == 2
+    media_calls = [c for c in channel._client.api.c2c_calls if c.get("msg_type") == 7]
+    assert len(media_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_media_gives_up_after_the_retry_budget(tmp_path) -> None:
+    channel = QQChannel(QQConfig(app_id="app", secret="secret", allow_from=["*"]), MessageBus())
+    channel._client = _FakeClient()
+
+    attachment = tmp_path / "report.pdf"
+    attachment.write_bytes(b"%PDF-1.4 payload")
+
+    upload = AsyncMock(return_value=None)
+    with patch.object(channel, "_post_base64file", new=upload):
+        sent = await channel._send_media("user1", str(attachment), "m1", False)
+
+    assert sent is False
+    assert upload.await_count == qq._QQ_MEDIA_UPLOAD_ATTEMPTS
+    assert [c for c in channel._client.api.c2c_calls if c.get("msg_type") == 7] == []

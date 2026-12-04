@@ -106,6 +106,13 @@ def _guess_send_file_type(filename: str) -> int:
 _RECONNECT_BACKOFF_START = 5
 _RECONNECT_BACKOFF_MAX = 300
 
+# botpy's Client defaults to a 5s total HTTP budget, and its BotHttp applies that
+# budget to the whole request -- including a multi-MB base64 upload body. A ~2.4 MB
+# attachment becomes a ~3.3 MB JSON body that regularly needs 5-8s from a cloud
+# host, so the default turns a slow-but-healthy upload into an empty response.
+_QQ_CLIENT_TIMEOUT = 30
+_QQ_MEDIA_UPLOAD_ATTEMPTS = 2
+
 
 def _is_network_error(exc: BaseException) -> bool:
     return isinstance(
@@ -124,6 +131,7 @@ def _make_bot_class(channel: QQChannel) -> type[Any]:
             super().__init__(  # pyright: ignore[reportUnknownMemberType]
                 intents=intents,
                 ext_handlers=False,
+                timeout=_QQ_CLIENT_TIMEOUT,
             )
             self._ws_backoff: dict[int, int] = {}
             self._ws_retry_at: dict[int, float] = {}
@@ -508,13 +516,23 @@ class QQChannel(BaseChannel):
             file_type = _guess_send_file_type(filename)
             file_data_b64 = base64.b64encode(data).decode()
 
-            media_obj = await self._post_base64file(
-                chat_id=chat_id,
-                is_group=is_group,
-                file_type=file_type,
-                file_data=file_data_b64,
-                file_name=filename,
-            )
+            media_obj: dict[str, Any] | None = None
+            for attempt in range(1, _QQ_MEDIA_UPLOAD_ATTEMPTS + 1):
+                media_obj = await self._post_base64file(
+                    chat_id=chat_id,
+                    is_group=is_group,
+                    file_type=file_type,
+                    file_data=file_data_b64,
+                    file_name=filename,
+                )
+                if media_obj:
+                    break
+                # botpy swallows the request timeout and hands back None, so an
+                # empty result is a transient failure worth one more attempt.
+                if attempt < _QQ_MEDIA_UPLOAD_ATTEMPTS:
+                    self.logger.warning(
+                        "media upload returned no file_info, retrying filename={}", filename
+                    )
             if not media_obj:
                 self.logger.error("media upload failed: empty response")
                 return False
